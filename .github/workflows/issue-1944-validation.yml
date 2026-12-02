@@ -1,0 +1,72 @@
+name: Validate isolation probe recovery
+on:
+  push:
+    branches: [ci/hikari-1944-validation-20261202]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: ${{ matrix.case }} / JDK 11
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: baseline
+            ref: c8d25c8fa031fca8b324c548b4e3cba6454d735a
+          - case: candidate
+            ref: 3f47ffd7abda89df47e52a2c9f8f7eb0f98468e0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '11'
+          cache: maven
+      - name: Record tested version
+        run: |
+          git rev-parse HEAD
+          java -version
+          mvn -version
+      - name: Verify the baseline reproduces the reported failure
+        if: matrix.case == 'baseline'
+        shell: bash
+        run: |
+          set +e
+          mvn -B -ntp -Dtest=ConnectionStateTest test > validation.log 2>&1
+          result=$?
+          set -e
+          cat validation.log
+          test "$result" -ne 0
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          reports = list(Path('target/surefire-reports').glob('TEST-*.xml'))
+          assert reports, 'No test report was produced'
+          cases = [c for p in reports for c in ET.parse(p).getroot().iter('testcase')]
+          failures = [(c.attrib['name'], ''.join((e.text or '') for e in c if e.tag in ('error', 'failure'))) for c in cases if any(e.tag in ('error', 'failure') for e in c)]
+          assert len(failures) == 1, failures
+          name, error = failures[0]
+          assert name == 'testTransactionIsolationAfterConnectionFailure', failures
+          assert '-1' in error and 'isolation' in error.lower(), error
+          assert len(cases) >= 4, 'The connection-state suite did not execute'
+          print('Baseline reproduced the isolation initialization failure; other executed cases passed.')
+          PY
+      - name: Build and test the candidate
+        if: matrix.case == 'candidate'
+        shell: bash
+        run: |
+          set -o pipefail
+          mvn -B -ntp clean package 2>&1 | tee validation.log
+      - name: Preserve reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolation-${{ matrix.case }}-jdk11-attempt-${{ github.run_attempt }}
+          path: |
+            validation.log
+            target/surefire-reports/
+          if-no-files-found: error
